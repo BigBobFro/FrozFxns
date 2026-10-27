@@ -9,7 +9,7 @@
     Author      :   Fro
     Date        :   23 October 2025
     Git         :   https://github.com/BigBobFro/FrozFxns
-    Version     :   1.7
+    Version     :   1.8
 
 .CHANGELOG
     1.0         = [23 Oct 2025] Module created
