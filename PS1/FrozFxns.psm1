@@ -16,6 +16,7 @@
     1.5         = [01 Jun 2026] Added StdDeviation function
     1.6         = [13 Jun 2026] Added RandomizeAssignment Function
     1.7         = [12 Aug 2026] Added MathMode Function
+    1.8         = [27 Oct 2026] Added Get-BetterTimeZone
 
 .USAGE
     Include "Include-module '<path>\FrozFxns.psm1'" near the beginning 
@@ -245,8 +246,10 @@ Function RandomizeAssignment{
 
 }
 
-function MathMode ([array]$ListIn = $null){
-    ## Math Mode: The Mode of a list is the most value that occurs most frequently
+Function MathMode{
+    ([array]$ListIn = $null)
+
+    ## Math Mode: The Mode of a list is the value that occurs most frequently
 	[array]$MostItem 	= $null
 	[int]$MostCount 	= 0
 	foreach($item in $ListIn){
@@ -265,3 +268,53 @@ function MathMode ([array]$ListIn = $null){
 	}
 	RETURN $MostItem
 }
+
+Function Get-BetterTimeZone{
+    param( [string]$IANAtz = $null )
+    ## IANAtz should follow standard naming conventions per https://www.iana.org/time-zones
+    ## See ("https://raw.githubusercontent.com/unicode-org/cldr/master/common/supplemental/windowsZones.xml") for Geo-Mapping of time zones
+    ## It is recommended to make a local copy of this github file pull and pull from your own repo
+    ## Compare to Microsoft TimeZone options: get-timezone -listavailable
+    <#  To save files locally to current running directory
+        $Response   = Invoke-WebRequest -Uri "https://data.iana.org/time-zones/tzdb/zone1970.tab" -UseBasicParsing
+        $Response.Content | out-file -filepath ".\IANA-TZ.tsv"
+        $Response   = Invoke-WebRequest -Uri "https://raw.githubusercontent.com/unicode-org/cldr/master/common/supplemental/windowsZones.xml"  -UseBasicParsing -ContentType 'application/xml'
+        $( $( [xml]$response.content ).supplementalData.windowsZones.mapTimezones.mapZone ) | out-file -filepath ".\IANA-ZoneMap.xml"
+    #>
+    ## If no IANA TimeZone is passed, the object returned will be for current machine locale
+
+
+    $url = "https://raw.githubusercontent.com/unicode-org/cldr/master/common/supplemental/windowsZones.xml" 
+    $response   = Invoke-WebRequest -Uri $url -UseBasicParsing -ContentType 'application/xml'
+    $IANAzones  = $( $( [xml]$response.content ).supplementalData.windowsZones.mapTimezones.mapZone )
+
+    if( !$( [string]::IsNullOrEmpty( $IANAtz ) ) ){                     ## When something is passed, find the IANA TZ and map to WinTZ
+        $map                = $( $IANAzones | ? { $_.type -like $IANAtz -and $_.territory -eq '001' } ).other
+        $tempTZ             = $( Get-TimeZone -Id $map )
+    } else { $tempTZ        = $( Get-TimeZone ) }                       ## When nothing passed, find local WinTZ directly 
+    
+    $currentTimeThere      = [System.TimeZoneInfo]::ConvertTimeFromUtc($( [datetime]::UtcNow ), $tempTZ )
+    #$IsDSTnow              = $tempTZ.IsDaylightSavingTime( $( [System.TimeZoneInfo]::ConvertTimeFromUtc($( [datetime]::UtcNow ), $tempTZ ) ) )
+    #$mappedTZ              = $IANAzones | ? { $_.other -eq $tempTz.ID -and $_.territory -eq '001' }
+
+    [array]$TZlist          = $( $IANAzones | ? {$( $_.other -like $tempTZ.ID ) -and $( $_.territory -ne '001') } ).type
+    if( $tempTZ.IsDaylightSavingTime( $( [System.TimeZoneInfo]::ConvertTimeFromUtc($( [datetime]::UtcNow ), $tempTZ ) ) )`
+        -and $tempTZ.SupportsDaylightSavingTime ){
+            $currentOffset  = $tempTZ.BaseUtcOffset + $( [timespan]::New(1,0,0) ) 
+    }
+    else { $currentOffset   = $tempTZ.BaseUtcOffset }
+    
+    $newObj = @{
+        "WinID"             = $tempTZ.Id
+        "DisplayName"       = $tempTZ.DisplayName
+        "StandardTime"      = $tempTZ.StandardName
+        "DaylightTime"      = $tempTZ.DaylightName
+        "STDoffset"         = $tempTZ.BaseUtcOffset
+        "DSTsupport"        = $tempTZ.SupportsDaylightSavingTime
+        "IANAlist"          = $TZlist
+        "CurrentOffset"     = $currentOffset
+        "CurrentTimeThere"  = $currentTimeThere
+    }
+    RETURN $newObj
+}
+
