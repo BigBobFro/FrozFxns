@@ -14,6 +14,7 @@
 .CHANGELOG
     1.0         = [01 Jun 2026] Module created
     1.1         = [05 Jun 2026] Text to List Function added
+    1.2         = [01 Dec 2026] Added Convert_IPrangeToCIDR, CountTargetsIP, and CIDR2IPrange. Removed 'ReduceIPv4Range' as was a incomplete WIP.
 
 .USAGE
     Include "Include-module '<path>\IPv4class.psm1'" near the beginning 
@@ -247,39 +248,252 @@ Function TextToList{
     RETURN $outputArray
 }
 
-Function Reduce-IPv4Range {
-    param( [array]$InputList = $null )
 
-    ## Input Validation
-    if($null -eq $inputlist){
-        write-host "Error: Nothing passed.  Nothing to do"
-        return $null
-    }
-    if($inputlist.count -le 0){
-        write-host "Error: Input list is empty"
-        return $null
-    } else {
-        [array]$workingList = @()
-        foreach($item in $inputlist){ ## DataValidation; All items must be valid IPv4 addresses
-            if([ipv4]$item.isvalid()) { $workingList += $item }
-        }
-        if($workingList.count -eq 0) { 
-            write-host "Error: No valid IPv4 addresses found"
-            return $null
-        }
+Function Convert-IPrangeToCIDR {
+    [CmdletBinding()]
+    param(
+        [Parameter (Mandatory)]
+        [string]$StartIP,
+        [Parameter (Mandatory)]
+        [string]$EndIP
+    )
+
+    Function Convert-IPToUInt32 {
+        param ([string]$IP)
+
+        $bytes = [System.Net.IPAddress]::Parse($IP).GetAddressBytes()
         
-        ### Sort working list to SortedList
-        $sortedList = $workinglist | sort-Object -Property { $_.Oct1 ,$_.Oct2 ,$_.Oct3,$_.Oct4 }
-
-        foreach($item in $sortedList){
-            if([int]$($item.oct4 / 2) -eq $($item.oct4 / 2)){       ### Even IP
-                if($debug){ write-host "Current IP ($item) is even"}
-                
-                # Check if next IP is in the list
-            }
-        }
-    
+        if ($bytes.Count -ne 4) { throw "Only IPv4 addresses are supported: $IP" }
+        return ([uint64]$bytes[0] -shl 24   -bor 
+                ([uint64]$bytes[1] -shl 16) -bor
+                ([uint64]$bytes[2] -shl 8)  -bor
+                ([uint64]$bytes[3])
+        )
     }
 
+    Function Convert-Uint32toIP{
+        param([Uint64]$value)
+
+        return '{0}.{1}.{2}.{3}' -f `
+            (($value -shr 24) -band 255),
+            (($value -shr 16) -band 255), 
+            (($value -shr 8) -band 255), 
+            ($value -band 255)
+    }
+
+    $start  = Convert-IPToUInt32 $startIP
+    $end    = Convert-IPToUInt32 $endIP
+
+    if($start -gt $end){Throw "StartIP must be less than or equal to EndIP"}
+
+    while ($start -le $end) {
+        # Largest CIDR block aligned to the current address
+        if($start -eq 0){ $blockSize = [uint64]4294967296}
+        else{$blockSize = $start -band (-$start)}
+
+        $remaining = $end - $start + 1
+
+        while($blockSize -gt $remaining){$blockSize = $blockSize / 2}
+
+        # Calculate Prefix length
+        $prefix = 32
+        $size   = $blockSize
+
+        while($size -gt 1){
+            $prefix--
+            $size = $size / 2
+        }
+        '{0}/{1}' -f (Convert-Uint32toIP $start), $prefix
+
+        $start+= $blocksize
+    }
 }
+
+Function CountTargetsIP { 
+    param( [string]$InputString = $null, [switch]$Debug ) 
+    $retVal     = 0 
+
+    if($null -eq $InputString){
+        write-host "Nothing passed nothing to do."
+        RETURN $retVal 
+    }else{
+        if($InputString.IndexOf("`n") -ge 0){
+            $InputString = $InputString.Replace("`n", ",")
+            if($debug){write-host "Current input string: $InputString"}
+        }
+        $unitCount = 1
+        foreach($unit in $($InputString.ToString() -split " |`n|,")){
+            if($unit.IndexOf("/") -ge 0){                                   ### Count CIDR block addresses
+                $CIDR       = $($unit -split "/")[1]
+                $tempCount  = [math]::Pow(2, $(32 - $CIDR))
+                if($debug){write-host "$unitCount :: Added $tempCount for $unit"}
+                $retVal     += $tempCount
+            }elseif($unit.IndexOf("-") -ge 0){                              ### Count IP Range addresses
+                $tempCount  = 1
+                $splitRange = $unit -split "-"
+                $IPstart    = [ipv4]$splitRange[0]
+                $IPend      = [ipv4]$splitRange[1]
+
+                $tempCount  += ($IPend.oct1 - $IPstart.oct1) * ([math]::Pow(2, 24))
+                $tempCount  += ($IPend.oct2 - $IPstart.oct2) * ([math]::Pow(2, 16))
+                $tempCount  += ($IPend.oct3 - $IPstart.oct3) * ([math]::Pow(2, 8))
+                $tempCount  += ($IPend.oct4 - $IPstart.oct4)
+
+                if($debug){write-host "$unitCount :: Added $tempCount for $unit"}
+                $retVal     += $tempCount
+            }else{                                                          ### Count individual IP addresses
+                if($debug){write-host "$unitCount :: Added 1 for $unit"}
+                $retVal++
+            }
+            $tempCount      = 0
+            $unitCount++
+        }
+        RETURN $retVal
+    }
+}
+
+
+Function CIDR2IPrange{
+    param([array]$InputObject, 
+            $SNthreshold = 0,           ## SNthreshold is where the reducing of CIDR to Ranges will cut off.  Any subnet equal or larger (smaller value) will be ignored
+            [switch]$Status,            ## Output status during calculations and reductions
+            [switch]$Debug
+    )
+
+    $starttime              = Get-Date
+    [array]$ArrayOutput     = @()
+    [array]$FinalOutput     = @()
+    $statusThreshold        = 1000      ## Interval period to report status if $status switch is passed
+
+    ## Override Switch param for status when item count is excessive (20x report threshold)
+    if($($($InputObject.Count) -gt ($statusThreshold * 20)) -and $(!$Status)){$Status = $true}
+
+    $i = 1
+    if($Status){ write-host "Input lines to process: $($InputObject.Count)" }
+    foreach($block in $InputObject){
+        $ignore     = $false
+        $skip       = $false
+        $parts      = $block -split "/"
+
+        ## Add items to skip or ignore
+        ## Skip Processing
+        ## Non-CIDR lines
+        if($block.IndexOf("/") -lt 0){$skip = $true}
+        ## CIDR Blocks bigger (smaller value) than threshold
+        if($parts[1] -le $SNthreshold){$skip = $true}
+
+        ## Ignore (poor data or commented text)
+        ## Blank or commented items
+        if([string]::IsNullOrEmpty($block) -or $block.StartsWith("#")){$ignore = $true}
+        ## Bad Subnets
+        if($parts[1] -lt 0 -or $parts[1] -gt 32){$ignore = $true}
+
+        if(!$skip -and !$ignore){                                   ## Processing valid CIDR blocks
+            if($debug){write-host "`nProcessing line $i`: $block"}
+            [int]$subnet    = $parts[1]
+            $startIP        = [ipv4]$parts[0]
+            $endIP          = [ipv4]$parts[0]
+            if($debug){write-host "Starting Values: $startIP`n$(" ".PadLeft(17))$endIP"}
+
+            if($subnet-lt 8){$endIP.oct1 = $startIP.oct1 + $([math]::Pow(2, $(8 - $subnet)) - 1);$subnet=8}
+            if($debug){write-host $endIP.ToString()}
+            if($subnet -lt 16){$endIP.oct2 = $startIP.oct2 + $([math]::Pow(2, $(16 - $subnet)) - 1);$subnet=16}
+            if($debug){write-host $endIP.ToString()}
+            if($subnet -lt 24){$endIP.oct3 = $startIP.oct3 + $([math]::Pow(2, $(24 - $subnet)) - 1);$subnet=24}
+            if($debug){write-host $endIP.ToString()}
+            if($subnet -lt 32){$endIP.oct4 = $startIP.oct4 + $([math]::Pow(2, $(32 - $subnet)) - 1)}
+            if($debug){write-host $endIP.ToString()}
+
+            $tempString     = $startIP.ToString()+"-"+$endIP.ToString()
+            $ArrayOutput    += $tempString
+        }elseif($skip){                                             ## Add entries that don't need to be de-CIDR'd, but only if not blank
+            $ArrayOutput    += $block
+        }                                                           ## Do nothing with Ignore
+        $i++                                                            ## Count the line items processed  
+        if($Status -and $( [int]$i/$statusThreshold -eq [decimal]$i/$statusThreshold)){write-host "`rTotal Lines Processed: $i" -NoNewLine}
+    }
+
+    ## Sort New List
+    $ArrayOutput = $ArrayOutput | sort { [version]$(if($_.IndexOfAny([char[]]@('-','/')) -gt 0){$($_ -split '[/-]')[0]}else{$_}) }
+    if($Status){write-host "`nCurrent Processing Time $($(get-date)-$($starttime))"}
+
+    ## Merge Adjacent ranges
+    if($Status){write-host "`nOutput Lines to Process: $($ArrayOutput.Count)"}
+    for($c=0;$c -le $($ArrayOutput.Count-1);$c++){
+        $skip       = $false
+        $noMerge    = $false
+        if($debug){write-host "Current counter: $c; Current block item: $($ArrayOutput[$c])";Read-Host}
+        if($ArrayOutput[$c].IndexOf('/') -ge 0){$skip = $true}
+        elseif($ArrayOutput[$c].IndexOf('-') -lt 0){$skip = $true}
+        else{
+            $WS     = [ipv4]$($ArrayOutput[$c] -split "-")[0]
+            $WE     = [ipv4]$($ArrayOutput[$c] -split "-")[1]
+            do{
+                $n = $c + 1         ## Set Next list item
+                if($debug){
+                    Write-Host "Current Next Counter: $n"
+                    Write-Host "Current: $($ArrayOutput[$c])`nNext:    $($ArrayOutput[$n])"
+                    Write-Host "working: $WS-$WE"
+                    Read-Host
+                }
+                if( $n -gt $($ArrayOutput.count - 1)){$noMerge = $true}         ## End of list
+                else{
+                    if($ArrayOutput[$n].IndexOf('/') -ge 0){$noMerge = $true}
+                    else{
+                        if($ArrayOutput[$c].IndexOf("-") -lt 0){
+                            $CS = [ipv4]$($ArrayOutput[$c])
+                            $CE = $WS
+                        }else{
+                            $CS = [ipv4]$($ArrayOutput[$c] -split "-")[0]
+                            $CE = [ipv4]$($ArrayOutput[$c] -split "-")[1]
+                        }
+                        if($ArrayOutput[$n].IndexOf("-") -lt 0){
+                            $NS = [ipv4]$($ArrayOutput[$n])
+                            $NE = $NS
+                        }else{
+                            $NS = [ipv4]$($ArrayOutput[$n] -split "-")[0]
+                            $NE = [ipv4]$($ArrayOutput[$n] -split "-")[1]
+                        }
+                        if( $( $( $CE.Increment(1) ).Same($NS) ) -ne $true){$noMerge = $true;if($debug){write-host "no merge"}}
+                        else{
+                            ## Merging
+                            if($debug){write-host "Merging: $WE -eq $($NS)"}
+                            $WE = $NE
+                            if($debug){write-host "New working: $WS-$WE"}
+                            $c++
+                            if($debug){write-host "Current Counter: $c"}
+                            $noMerge = $false
+                        }
+                    }
+                }
+            }until($noMerge -or $($c -eq $($ArrayOutput.Count)))
+
+            if($debug){write-host "Adding item: $WS - $WE"}
+            if($WE.same($WS)){$FinalOutput += $WS}                      ## Add only the single IP to final output if range is a single IP in length
+            else{$FinalOutput += $($WS.ToString()+"-"+$WE.ToString())}
+        }
+        if($skip){$FinalOutput += $ArrayOutput[$c]}
+        if($Status -and $([int]$($c/$statusThreshold) -eq [decimal]$($c/$statusThreshold))){write-host "`rOutput Lines Processed: $($c)" -NoNewline}
+    }
+    if($status){write-host "Total Processing Time: $($(get-date)-$($starttime))"}
+    RETURN $FinalOutput
+}
+
+
+Exit 0
+
+##########################
+### Usage Examples and ###
+###   Debugging tools  ###
+##########################
+
+Convert-IPrangeToCIDR -StartIP "192.168.1.1" -EndIP "192.168.3.255"
+
+$TestListData   = @("192.168.3.0/24","192.168.8.0/22","192.168.12.0/25","192.168.15.5-192.168.16.25","209.98.98.98","192.168.2.128/25")
+$inputobject = $TestListData
+
+CountTargetsIP $TestListData
+
+CIDR2IPrange $TestListData 
+
 
